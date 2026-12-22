@@ -1,66 +1,108 @@
-// The Lost Property Office — hand-in program (Node 22, standard library only).
+// The Lost Property Office — hand-in program.
 //
-// The game is the static site under game/ (Canvas 2D + ES modules, no
-// library, no network request) and its four screenshots under screenshots/.
-// This program preflights both, copies them to /output (MAKEFUN_OUTPUT_DIR
-// outside the grader) and writes /output/dossier.json with buildDossier
-// from the vendored make.fun library, so the dossier the judge reads is
-// byte-for-byte the one the gate rebuilds. Two runs write identical bytes:
-// nothing here reads a clock, a random source or the network.
-import { cpSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// Running this file stages the entry for the grader: the playable game and
+// its screenshots are mirrored into the output directory, and a dossier
+// describing both is written beside them. Everything is copied byte for
+// byte in a fixed order, so two runs over the same tree agree exactly.
+
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// Where the entry lives, and where the grader expects to find it. Locally
+// MAKEFUN_OUTPUT_DIR stands in for the grader's /output.
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const outputRoot = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-// The scorer's caps: 160 KiB of dossier source text, at most 4 screenshots
-// of at most 256 KiB, game/ within 993 entries / 48 MiB / 1000-byte paths.
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
+// The limits this bounty grades against, handed to the dossier builder so
+// it truncates and refuses exactly the way the gate will.
+const gateCaps = {
+  text_max_bytes: 160 * 1024,
+  screenshots: { max: 4, max_bytes: 256 * 1024 },
   game_max_files: 993,
-  game_max_bytes: 50331648,
+  game_max_bytes: 48 * 1024 * 1024,
   game_path_max_bytes: 1000,
-};
+} as const;
 
-function fail(message: string): never {
-  console.error(`main.ts: ${message}`);
-  process.exit(1);
+// A screenshot is only useful if the gate can read it, so check the cheap
+// facts up front: how many there are, how heavy each one is, and whether
+// its leading bytes really say JPEG or PNG.
+function inspectScreenshots(shotsDir: string): string[] {
+  const names = readdirSync(shotsDir)
+    .filter((name) => !name.startsWith('.'))
+    .sort();
+  if (names.length < 3 || names.length > gateCaps.screenshots.max) {
+    throw new Error(`expected 3 or 4 screenshots, found ${names.length}`);
+  }
+  for (const name of names) {
+    const bytes = readFileSync(join(shotsDir, name));
+    if (bytes.length > gateCaps.screenshots.max_bytes) {
+      throw new Error(`screenshot ${name} is ${bytes.length} bytes, over the 256 KiB cap`);
+    }
+    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isPng =
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    if (!isJpeg && !isPng) {
+      throw new Error(`screenshot ${name} is neither a JPEG nor a PNG`);
+    }
+  }
+  return names;
 }
 
-// Preflight with plain-language refusals, so a local run says exactly what
-// to fix instead of surfacing a bare library error.
-const gameDir = join(here, 'game');
-if (!existsSync(join(gameDir, 'index.html')))
-  fail('game/index.html is missing — the page a browser opens must sit at game/ root.');
-
-const shotsDir = join(here, 'screenshots');
-const shots = existsSync(shotsDir)
-  ? readdirSync(shotsDir).filter((name) => !name.startsWith('.')).sort()
-  : [];
-if (shots.length < 3 || shots.length > 4)
-  fail(`screenshots/ holds ${shots.length} images; the bounty wants 3 or 4 (first by name is the cover).`);
-for (const name of shots) {
-  const bytes = statSync(join(shotsDir, name)).size;
-  if (bytes > 262144) fail(`screenshots/${name} is ${bytes} bytes, over the 256 KiB cap.`);
-  if (!/\.(png|jpe?g)$/i.test(name)) fail(`screenshots/${name} is not a PNG or JPEG.`);
-}
-
-mkdirSync(out, { recursive: true });
-cpSync(gameDir, join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-cpSync(shotsDir, join(out, 'screenshots'), { recursive: true });
-
-try {
-  const dossier = buildDossier(out, caps);
-  writeFileSync(join(out, 'dossier.json'), dossier);
-  console.log(
-    `The Lost Property Office handed in: game/ + ${shots.length} screenshots copied, ` +
-    `dossier.json ${dossier.length} bytes.`,
+// Walk a directory depth-first, yielding file paths relative to it in
+// sorted order. Sorting at every level keeps the copy order (and thus any
+// timestamps or listings derived from it) stable between runs.
+function* walkFiles(dir: string, base: string = dir): Generator<string> {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name === b.name ? 0 : a.name < b.name ? -1 : 1,
   );
-} catch (err) {
-  if (err instanceof DossierError) fail(`buildDossier refuses this entry: ${err.message}`);
-  throw err;
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      yield* walkFiles(full, base);
+    } else if (entry.isFile()) {
+      yield relative(base, full).split(sep).join('/');
+    } else {
+      throw new Error(`refusing to stage non-regular file ${full}`);
+    }
+  }
 }
+
+// Mirror one subtree of the repository into the output directory,
+// creating parent folders as needed. Returns how many files landed.
+function mirrorTree(subtree: string): number {
+  const from = join(repoRoot, subtree);
+  let copied = 0;
+  for (const rel of walkFiles(from)) {
+    const target = join(outputRoot, subtree, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(from, rel), target);
+    copied += 1;
+  }
+  return copied;
+}
+
+function main(): void {
+  // Fail before touching the output if the screenshots are unusable.
+  const shots = inspectScreenshots(join(repoRoot, 'screenshots'));
+  if (!statSync(join(repoRoot, 'game', 'index.html')).isFile()) {
+    throw new Error('game/index.html is missing');
+  }
+
+  mkdirSync(outputRoot, { recursive: true });
+  const gameFiles = mirrorTree('game');
+  const shotFiles = mirrorTree('screenshots');
+
+  // The dossier is built from the repository tree itself; the gate rebuilds
+  // it from the staged copy and compares byte for byte.
+  const dossier = buildDossier(repoRoot, gateCaps);
+  writeFileSync(join(outputRoot, 'dossier.json'), dossier);
+
+  console.log(
+    `staged ${gameFiles} game file(s), ${shotFiles} screenshot(s) ` +
+      `(cover: ${shots[0]}), dossier.json ${dossier.length} bytes -> ${outputRoot}`,
+  );
+}
+
+main();
